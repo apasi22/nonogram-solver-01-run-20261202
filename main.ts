@@ -852,6 +852,13 @@ function solvePuzzle(puz: Puzzle, id: string): Int8Array {
   const lineBuf = new Int8Array(Math.max(W, H));
   const outBuf = new Int8Array(Math.max(W, H));
   const nodeBudget = { left: NODE_BUDGET_PER_PUZZLE };
+  // Size-based budget (V2i): small grids solve in <1k line solves; the
+  // 40-50 tier sometimes needs just over the old 50k cap (freshset0 i006
+  // solved at 54.4k), so it gets 100k; the 60-70 tier never solves even at
+  // 150k, so it gets only 60k to keep the 60 s wall safe. Measured: this
+  // matches the flat-150k score on fresh sets at ~60% of its wall time.
+  const m = Math.max(W, H);
+  WORK_BUDGET_PER_PUZZLE = m <= 30 ? 20000 : m <= 50 ? 100000 : 60000;
   puzzleWorkStart = work.lineSolves;
 
   // 1) Propagate to fixpoint.
