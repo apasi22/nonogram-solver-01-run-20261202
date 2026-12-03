@@ -55,6 +55,9 @@ export interface CDCLStats {
   learntLenMin: number;
   noUipFallbacks: number;
   wallMs: number;
+  minConflicts: number; // conflicts whose clause was greedily minimised
+  minConflictSaved: number; // literals removed from conflict clauses
+  minLearntRemoved: number; // literals removed by learnt minimisation
 }
 
 export interface CDCLResult {
@@ -68,6 +71,14 @@ export interface CDCLOptions {
   clauseCap: number; // max learned clauses before deletion at restart
   verbose?: boolean;
   logEvery?: number; // log every N conflicts when verbose
+  // Minimise dead-line conflict clauses greedily (sound; costs extra line
+  // solves, counted against the budget). Default true.
+  minimizeConflicts?: boolean;
+  // Only minimise conflict clauses with at least this many literals.
+  minConflictSize?: number;
+  // MiniSAT-style learned-clause minimisation (no extra line solves).
+  // Default true.
+  minimizeLearnt?: boolean;
   // DEBUG ONLY: planted solution grid (FILLED/EMPTY). When set, every
   // learned clause is verified against it; an invalid clause throws.
   debugPlanted?: Int8Array;
@@ -81,6 +92,9 @@ const DEFAULT_OPTS: CDCLOptions = {
   clauseCap: 10000,
   verbose: false,
   logEvery: 1000,
+  minimizeConflicts: true,
+  minConflictSize: 10,
+  minimizeLearnt: true,
 };
 
 export class CDCLSolver {
@@ -138,6 +152,15 @@ export class CDCLSolver {
   private seen: Uint8Array;
   private seenList: number[] = [];
   private lastAnalyzeTrace = "";
+  // Learned-clause minimisation scratch.
+  private seenLit: Uint8Array; // literal (occIdx) present in the learnt clause
+  private redCache: Int8Array; // per-var redundancy memo: 0 unknown, 1 yes, -1 no
+  private minConflicts = 0; // conflicts whose clause was minimised
+  private minConflictSaved = 0; // literals removed from conflict clauses
+  private minLearntRemoved = 0; // literals removed by learnt minimisation
+  // Conflict-minimisation scratch buffers.
+  private minTestBuf: Int8Array;
+  private minOutBuf: Int8Array;
 
   constructor(puz: ReturnType<typeof parsePuzzle>, opts?: Partial<CDCLOptions>) {
     this.puz = puz;
@@ -157,6 +180,10 @@ export class CDCLSolver {
     this.lineBuf = new Int8Array(Math.max(this.W, this.H));
     this.outBuf = new Int8Array(Math.max(this.W, this.H));
     this.seen = new Uint8Array(this.nVars);
+    this.seenLit = new Uint8Array(2 * this.nVars);
+    this.redCache = new Int8Array(this.nVars);
+    this.minTestBuf = new Int8Array(Math.max(this.W, this.H));
+    this.minOutBuf = new Int8Array(Math.max(this.W, this.H));
     this.occ = Array.from({ length: 2 * this.nVars }, () => []);
     // Seed phase + activity from root line marginals (deterministic).
     this.seedMarginals();
@@ -403,18 +430,32 @@ export class CDCLSolver {
         if (this.lineBuf[i] !== UNKNOWN) assignedCount++;
       }
       const reasonPrefix = new Int32Array(assignedCount);
+      const assignedPos = new Int32Array(assignedCount);
       {
         let k = 0;
         for (let i = 0; i < n; i++) {
           if (this.lineBuf[i] === UNKNOWN) continue;
           const pos = isRow ? idx * W + i : i * W + idx;
+          assignedPos[k] = i;
           reasonPrefix[k++] = litFor(pos, this.lineBuf[i] === FILLED);
         }
       }
       if (!solveLine(this.lineBuf.subarray(0, n), table, this.outBuf)) {
-        // Conflict: negate all assigned literals in the line.
-        const confl = new Int32Array(assignedCount);
-        for (let k = 0; k < assignedCount; k++) confl[k] = -reasonPrefix[k];
+        // Conflict: negate the assigned literals in the line. Greedily
+        // minimise the clause first when it is large (sound: the line
+        // stays dead under the kept subset).
+        let confl: Int32Array;
+        if (this.opts.minimizeConflicts && assignedCount >= (this.opts.minConflictSize ?? 10)) {
+          const assigned: { pos: number; lit: number; level: number }[] = [];
+          for (let k = 0; k < assignedCount; k++) {
+            const pos = isRow ? idx * W + assignedPos[k] : assignedPos[k] * W + idx;
+            assigned.push({ pos: assignedPos[k], lit: reasonPrefix[k], level: this.level[pos] });
+          }
+          confl = this.minimizeConflict(this.lineBuf.subarray(0, n), n, table, assigned);
+        } else {
+          confl = new Int32Array(assignedCount);
+          for (let k = 0; k < assignedCount; k++) confl[k] = -reasonPrefix[k];
+        }
         return { conflict: confl, assignedAny, budgetOut: false };
       }
       // Apply deductions.
@@ -457,6 +498,120 @@ export class CDCLSolver {
     if (typeof rsn === "number") return this.clauses[rsn];
     return rsn.clause;
   }
+  // --- learned-clause minimisation (MiniSAT style) -------------------------
+  // A literal p in the learnt clause C (p != asserting) is redundant if
+  // every antecedent of reason(var(p)) is already in C or is itself
+  // redundant. Then C \ {p} is still a valid consequence (any model
+  // falsifying C \ {p} satisfies all antecedents, hence by the reason
+  // clause satisfies p too, so it falsifies C -- contradiction with C
+  // being a consequence), and C \ {p} stays falsified + unit after
+  // backjumping, so p can be dropped. The reason graph is a DAG in trail
+  // order (antecedents precede the implied var), so the recursion
+  // terminates; the depth cap + memo make it conservative and bounded.
+  // `lit` must be FALSE under the current assignment (all literals in C
+  // and in reason clauses, except the implied one, are).
+  private litRedundant(lit: number, depth: number): boolean {
+    const v = varOf(lit);
+    const cached = this.redCache[v];
+    if (cached !== 0) return cached === 1;
+    if (depth > 12) {
+      this.redCache[v] = -1;
+      return false;
+    }
+    const rsn = this.reason[v];
+    if (rsn === null) {
+      this.redCache[v] = -1;
+      return false; // decision var: no reason
+    }
+    const clause = typeof rsn === "number" ? this.clauses[rsn] : rsn.clause;
+    const implied = -lit; // the true literal for v
+    for (let j = 0; j < clause.length; j++) {
+      const q = clause[j];
+      if (q === implied) continue;
+      if (this.seenLit[this.occIdx(q)]) continue;
+      if (this.litRedundant(q, depth + 1)) continue;
+      this.redCache[v] = -1;
+      return false;
+    }
+    this.redCache[v] = 1;
+    return true;
+  }
+
+  // Minimise a learnt clause in place (returns a possibly shorter clause)
+  // and recompute the backjump level. The asserting literal (index 0) is
+  // never removed. The max-level literal is kept second (convention).
+  private minimizeLearnt(out: Int32Array, backLevel: number): { clause: Int32Array; backLevel: number } {
+    if (!this.opts.minimizeLearnt || out.length <= 2) return { clause: out, backLevel };
+    for (let j = 0; j < out.length; j++) this.seenLit[this.occIdx(out[j])] = 1;
+    this.redCache.fill(0);
+    const keep: number[] = [out[0]];
+    for (let j = 1; j < out.length; j++) {
+      if (!this.litRedundant(out[j], 0)) keep.push(out[j]);
+    }
+    for (let j = 0; j < out.length; j++) this.seenLit[this.occIdx(out[j])] = 0;
+    this.minLearntRemoved += out.length - keep.length;
+    const clause = new Int32Array(keep);
+    let bl = 0;
+    let maxI = -1;
+    for (let j = 1; j < clause.length; j++) {
+      const lv = this.level[varOf(clause[j])];
+      if (lv > bl) {
+        bl = lv;
+        maxI = j;
+      }
+    }
+    if (maxI > 1) {
+      const tmp = clause[1];
+      clause[1] = clause[maxI];
+      clause[maxI] = tmp;
+    }
+    return { clause, backLevel: bl };
+  }
+
+  // --- conflict-clause minimisation (greedy deletion) -----------------------
+  // The line is dead under its current assignment. Find a small subset S of
+  // the assigned literals under which it is still dead; the negation of S
+  // is then a valid (shorter) conflict clause. Greedy single pass, trying
+  // to drop literals in descending level order (keeps low-level literals,
+  // which backjump better). Each drop attempt is one line solve, counted
+  // against the budget; if the budget runs out mid-pass, the current subset
+  // is still valid (the line stays dead under it throughout).
+  private minimizeConflict(
+    lineCells: Int8Array,
+    n: number,
+    table: Parameters<typeof solveLine>[1],
+    assigned: { pos: number; lit: number; level: number }[]
+  ): Int32Array {
+    const minTest = this.minTestBuf;
+    const minOut = this.minOutBuf;
+    for (let i = 0; i < n; i++) minTest[i] = lineCells[i];
+    const order = assigned
+      .map((a, i) => ({ ...a, idx: i }))
+      .sort((a, b) => b.level - a.level || b.pos - a.pos);
+    const kept = new Uint8Array(assigned.length).fill(1);
+    for (const a of order) {
+      if (work.lineSolves - this.startLineSolves >= this.opts.lineSolveBudget) break;
+      const saved = minTest[a.pos];
+      minTest[a.pos] = UNKNOWN;
+      const stillDead = !solveLine(minTest.subarray(0, n), table, minOut);
+      if (stillDead) {
+        kept[a.idx] = 0; // dropped; minTest stays dead
+      } else {
+        minTest[a.pos] = saved; // restore
+      }
+    }
+    let cnt = 0;
+    for (let i = 0; i < assigned.length; i++) if (kept[i]) cnt++;
+    const clause = new Int32Array(cnt);
+    let j = 0;
+    for (let i = 0; i < assigned.length; i++) {
+      if (kept[i]) clause[j++] = -assigned[i].lit;
+    }
+    this.minConflicts++;
+    this.minConflictSaved += assigned.length - cnt;
+    return clause;
+  }
+
   // Analyze a falsified clause. Returns the learned clause (first literal =
   // asserting literal), the backjump level, or {unsat:true} for a level-0
   // conflict. Falls back to chronological backtrack if (defensively) the
@@ -559,9 +714,9 @@ export class CDCLSolver {
       return { fallback: true };
     }
     // p is the UIP literal (true for its var). Learned clause = [~p] + learnt.
-    const out = new Int32Array(learnt.length + 1);
-    out[0] = -p;
-    for (let i = 0; i < learnt.length; i++) out[i + 1] = learnt[i];
+    const raw = new Int32Array(learnt.length + 1);
+    raw[0] = -p;
+    for (let i = 0; i < learnt.length; i++) raw[i + 1] = learnt[i];
     // Backjump level = max level among learnt[0..] (the non-UIP literals).
     let backLevel = 0;
     let maxI = -1;
@@ -574,10 +729,15 @@ export class CDCLSolver {
     }
     // Keep the max-level literal second (convention; helps BCP locality).
     if (maxI >= 0 && maxI !== 0) {
-      const tmp = out[1];
-      out[1] = out[maxI + 1];
-      out[maxI + 1] = tmp;
+      const tmp = raw[1];
+      raw[1] = raw[maxI + 1];
+      raw[maxI + 1] = tmp;
     }
+    // Minimise the learnt clause (MiniSAT style) and recompute the
+    // backjump level from the minimised clause.
+    const min = this.minimizeLearnt(raw, backLevel);
+    const out = min.clause;
+    backLevel = min.backLevel;
     if (this.opts.debugPlanted) {
       // Verify: every non-asserting literal's var must be assigned at a level
       // <= backLevel (so the clause is unit after backtracking).
@@ -608,7 +768,7 @@ export class CDCLSolver {
     if (out.length < this.learntLenMin) this.learntLenMin = out.length;
     if (this.opts.debugPlanted && this.conflicts <= 2) {
       console.error(
-        `[cdcl-DEBUG] ANALYZE RETURN conflicts=${this.conflicts} backLevel=${backLevel} curLevel=${this.curLevel} learntLen=${learnt.length} maxLearntLvl=${Math.max(-1, ...learnt.map((l) => this.level[varOf(l)]))} asserting=${-p} trailLimLen=${this.trailLim.length} trailLen=${this.trail.length}`
+        `[cdcl-DEBUG] ANALYZE RETURN conflicts=${this.conflicts} backLevel=${backLevel} curLevel=${this.curLevel} learntLen=${out.length} (raw ${raw.length}) maxLearntLvl=${Math.max(-1, ...learnt.map((l) => this.level[varOf(l)]))} asserting=${-p} trailLimLen=${this.trailLim.length} trailLen=${this.trail.length}`
       );
     }
     return { learnt: out, backLevel, asserting: -p };
@@ -724,6 +884,9 @@ export class CDCLSolver {
       learntLenMin: this.learntLenMin === Infinity ? 0 : this.learntLenMin,
       noUipFallbacks: this.noUipFallbacks,
       wallMs: Date.now() - this.t0,
+      minConflicts: this.minConflicts,
+      minConflictSaved: this.minConflictSaved,
+      minLearntRemoved: this.minLearntRemoved,
     });
 
     // Initial propagation at level 0.

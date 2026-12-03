@@ -4,10 +4,14 @@
 //
 // The search stage is CDCL-SAT (DPLL(T)): one Boolean variable per cell, the
 // exact DFA line solver as the theory propagator, 1-UIP conflict learning,
-// VSIDS branching and Luby restarts (see cdcl.ts). It replaces the DFS of v2:
-// it solves the practice set's i006 in ~2.3k line solves (v2: ~54k) and a
-// tier 40-50 grid in all three fresh sets (v2: none in one set), so the
-// fresh-set average rises from 467k to 500k at the same practice 500k.
+// VSIDS branching and Luby restarts (see cdcl.ts). v5 minimises the clauses
+// the CDCL learns -- greedy minimal dead-line conflict clauses + MiniSAT-style
+// learned-clause minimisation -- which cuts the mean learnt-clause length
+// from ~120 literals to ~20-60 and cracks fresh tier 40-50 grids v4 could
+// not solve even at 500k (set1 i006 at ~174k); with the 40-50 budget raised
+// to 500k it also solves set0 i005 (~440k). Fresh-set average rises from
+// 500k (v4) to ~567k. The 60-70 tier is cut to 30k (it never solves) to
+// fund the 40-50 increase within the 60 s wall.
 //
 // Input:  $MAKEFUN_INPUT_DIR (else /input) / <id>/puzzle.txt
 //   line 1: "<width> <height>"
@@ -860,13 +864,13 @@ function solvePuzzle(puz: Puzzle, id: string): Int8Array {
   const lineBuf = new Int8Array(Math.max(W, H));
   const outBuf = new Int8Array(Math.max(W, H));
   const nodeBudget = { left: NODE_BUDGET_PER_PUZZLE };
-  // Size-based budget (V2i): small grids solve in <1k line solves; the
-  // 40-50 tier sometimes needs just over the old 50k cap (freshset0 i006
-  // solved at 54.4k), so it gets 100k; the 60-70 tier never solves even at
-  // 150k, so it gets only 60k to keep the 60 s wall safe. Measured: this
-  // matches the flat-150k score on fresh sets at ~60% of its wall time.
+  // Size-based budget (V2i, revised v5): small grids solve in <1k line
+  // solves; the 40-50 tier needs up to ~440k with the minimised CDCL
+  // (fresh set0 i005 solves at ~440k, set1 i006 at ~174k), so it gets
+  // 500k; the 60-70 tier never solves even at 200k, so it gets only 30k
+  // to keep the 60 s wall safe.
   const m = Math.max(W, H);
-  WORK_BUDGET_PER_PUZZLE = m <= 30 ? 20000 : m <= 50 ? 100000 : 60000;
+  WORK_BUDGET_PER_PUZZLE = m <= 30 ? 20000 : m <= 50 ? 500000 : 30000;
   puzzleWorkStart = work.lineSolves;
 
   // 1) Propagate to fixpoint.
@@ -894,6 +898,10 @@ function solvePuzzle(puz: Puzzle, id: string): Int8Array {
   // searches from scratch (its theory propagator re-derives the
   // propagation/probing above cheaply). Budget = the per-puzzle cap minus
   // what propagation/probing already spent, so the cap is honoured.
+  // (v5: the 40-50 tier gets 500k -- fresh set0 i005 solves at ~440k and
+  // set1 i006 at ~174k with the minimised CDCL, while neither solves at
+  // 100k; the 60-70 tier is cut to 30k because it never solves even at
+  // 200k, and the wall saving funds the 40-50 increase.)
   const cdclBudget = WORK_BUDGET_PER_PUZZLE - (work.lineSolves - puzzleWorkStart);
   if (cdclBudget > 0) {
     const textLines = [`${W} ${H}`];
