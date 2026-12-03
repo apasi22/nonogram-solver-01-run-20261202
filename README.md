@@ -18,24 +18,32 @@ Exact nonogram solver for the `nonogram-solver-01-run-20261202` competition
 3. **Probing.** For a bounded set of unknown cells, each value is tried with
    a full propagation; a contradiction forces the opposite value. Cheap and
    finds cells plain propagation misses.
-4. **Backtracking search.** If propagation + probing stall, a DFS branches
-   on the most constrained line (fewest completions, enumerated from the
-   DFA) or, failing that, on the single most constrained cell, trying the
-   likelier value first (completion fractions from the DFA). Propagation
-   runs at every node.
+4. **CDCL-SAT search (v4).** If propagation + probing stall, a CDCL solver
+   takes over (`cdcl.ts`): one Boolean variable per cell, the exact DFA line
+   solver as the theory propagator (DPLL(T) / lazy clause generation), 1-UIP
+   conflict learning, VSIDS branching with phase saving seeded from the
+   root line marginals, and Luby restarts. There are no static Boolean
+   clauses; clauses exist only as learned clauses from conflicts. It
+   replaces the v2 DFS: it solves the practice set's i006 in ~2.3k line
+   solves (v2: ~54k) and a tier 40-50 grid in all three fresh sets (v2:
+   none in one set).
 
 ## Determinism and budget
 
-- No clock, no randomness, no `Date.now()` anywhere. All budgets are
-  counted work units (line solves, DFS nodes, probes), so two runs of the
-  same input produce byte-identical output.
+- No clock, no randomness, no `Date.now()` anywhere in the solver. All
+  budgets are counted work units (line solves, CDCL conflicts), so two runs
+  of the same input produce byte-identical output.
 - Global work budget plus a per-puzzle cap, so one very hard puzzle cannot
   starve the rest of the set. The whole 10-puzzle practice set runs in
-  about 15 seconds, well inside the 60-second wall.
+  about 17 seconds, well inside the 60-second wall.
 
 ## Practice results (grade-local, `--driver process`)
 
 - Score **500,000** (5 of 10 grids solved: i001, i002, i003, i004, i006).
+- Fresh sets (new draws, same tiers — the final uses a new draw):
+  **500,000 / 500,000 / 500,000, average 500,000**, vs v2's
+  500,000 / 500,000 / 400,000 (average 467,000). The gain is one extra
+  tier 40-50 grid in the third fresh set (v2 solved none there).
 - House baseline (line-guess 1.0.0) scores 200,000 on the same set.
 - All 10 instances answered in the required format; output verified
   cell-by-cell against the puzzle clues.
