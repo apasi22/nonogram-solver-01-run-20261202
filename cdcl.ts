@@ -79,6 +79,26 @@ export interface CDCLOptions {
   // MiniSAT-style learned-clause minimisation (no extra line solves).
   // Default true.
   minimizeLearnt?: boolean;
+  // v9: phase hint from a local-search grid (e.g. simulated annealing).
+  // When set, overrides the marginal-seeded phase: phase[v] = +1 if the
+  // hint grid has FILLED at v, -1 if EMPTY. A hint only changes the VALUE
+  // tried first at each decision; it cannot make the solver unsound (every
+  // assignment is still verified by propagation / conflict analysis, and a
+  // wrong phase just costs a conflict + backtrack like any wrong decision).
+  // Cells with hint 0 (UNKNOWN) keep the marginal-seeded phase.
+  initialPhase?: Int8Array;
+  // v9: LNS fixed cells (Large Neighborhood Search). When set, cells with
+  // fixed[v] = FILLED(1) / EMPTY(2) are assigned at level 0 before solving
+  // and PRESERVED across restarts (backtrack(0) keeps them). Cells with
+  // fixed[v] = 0 are free. If the fixed assignment contradicts the puzzle,
+  // the initial propagation returns a conflict and solve() reports UNSAT
+  // (correct: the fixed set is wrong, so LNS must try another free set).
+  // A fixed cell is never re-decided; its phase is irrelevant. Soundness:
+  // fixed cells are level-0 facts verified by the same propagation that
+  // verifies every other assignment; a wrong fixed set can only yield
+  // UNSAT (never a wrong solution), because the final grid is still fully
+  // verified by solveLine on every line.
+  fixed?: Int8Array;
   // DEBUG ONLY: planted solution grid (FILLED/EMPTY). When set, every
   // learned clause is verified against it; an invalid clause throws.
   debugPlanted?: Int8Array;
@@ -118,6 +138,8 @@ export class CDCLSolver {
   private trailLim: number[] = [0];
   private qhead = 0;
   private curLevel = 0;
+  // v9 LNS: number of level-0 fixed cells (preserved across restarts).
+  private numFixed = 0;
 
   // Learned clauses (Boolean only). occ lists indexed by literal.
   private clauses: Int32Array[] = [];
@@ -187,6 +209,33 @@ export class CDCLSolver {
     this.occ = Array.from({ length: 2 * this.nVars }, () => []);
     // Seed phase + activity from root line marginals (deterministic).
     this.seedMarginals();
+    // v9: override the seeded phase with a local-search hint grid when
+    // provided (hint uses cell codes FILLED=1 / EMPTY=2; 0 keeps the seed).
+    // This is only a decision-value preference; soundness is unaffected.
+    if (this.opts.initialPhase) {
+      const hint = this.opts.initialPhase;
+      for (let v = 0; v < this.nVars; v++) {
+        if (hint[v] === FILLED) this.phase[v] = 1;
+        else if (hint[v] === EMPTY) this.phase[v] = -1;
+      }
+    }
+    // v9 LNS: assign fixed cells at level 0 (before any decision). They
+    // sit at the BOTTOM of the trail (positions 0..numFixed-1) and are
+    // preserved by backtrack(0) (see backtrack). Their lines are marked
+    // dirty by assignVar, so the initial propagation verifies them: a
+    // contradictory fixed set yields a level-0 conflict -> UNSAT (correct).
+    if (this.opts.fixed) {
+      const fx = this.opts.fixed;
+      for (let v = 0; v < this.nVars; v++) {
+        if (fx[v] === FILLED) {
+          this.assignVar(v, 1, 0, null);
+          this.numFixed++;
+        } else if (fx[v] === EMPTY) {
+          this.assignVar(v, -1, 0, null);
+          this.numFixed++;
+        }
+      }
+    }
     // All lines dirty initially.
     for (let l = 0; l < this.totalLines; l++) this.markDirty(l);
   }
@@ -343,9 +392,17 @@ export class CDCLSolver {
     // trailLim[toLevel], deleting one level too many -- level-toLevel vars
     // that a learned clause still needs, making it non-unit.)
     // toLevel==0 clears the whole trail (restart: level-0 facts re-derived).
+    // v9 LNS: when fixed cells exist, they sit at the BOTTOM of the trail
+    // (positions 0..numFixed-1, level 0) and must SURVIVE a restart, so
+    // target is numFixed instead of 0. All other trail vars are popped as
+    // before. qhead is reset to 0 so BCP re-processes the fixed vars and
+    // re-derives their Boolean consequences (which were popped with the
+    // restart); without this, unit consequences of fixed vars would be lost
+    // until the vars are re-decided. With numFixed==0 this is a no-op
+    // (target 0, qhead 0 == trail.length 0).
     let target: number;
     if (toLevel === 0) {
-      target = 0;
+      target = this.numFixed;
     } else if (toLevel >= this.curLevel) {
       target = this.trail.length;
     } else {
@@ -361,7 +418,7 @@ export class CDCLSolver {
     }
     this.trailLim.length = toLevel + 1;
     this.curLevel = toLevel;
-    this.qhead = this.trail.length;
+    this.qhead = toLevel === 0 && this.numFixed > 0 ? 0 : this.trail.length;
   }
 
   // --- Boolean propagation (occurrence lists) ---------------------------------
